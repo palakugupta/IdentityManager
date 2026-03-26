@@ -17,11 +17,11 @@ load_dotenv()
 
 router = APIRouter()
 
-# Okta Configuration
-OKTA_DOMAIN = os.getenv("OKTA_DOMAIN")
-OKTA_CLIENT_ID = os.getenv("OKTA_CLIENT_ID")
-OKTA_CLIENT_SECRET = os.getenv("OKTA_CLIENT_SECRET")
-OKTA_REDIRECT_URI = os.getenv("OKTA_REDIRECT_URI")
+# Auth0 Configuration
+AUTH0_DOMAIN = os.getenv("AUTH0_DOMAIN")
+AUTH0_CLIENT_ID = os.getenv("AUTH0_CLIENT_ID")
+AUTH0_CLIENT_SECRET = os.getenv("AUTH0_CLIENT_SECRET")
+AUTH0_REDIRECT_URI = os.getenv("AUTH0_REDIRECT_URI")
 
 # Pydantic models
 class UserSignup(BaseModel):
@@ -121,37 +121,37 @@ async def login(user_data: UserLogin, db: Session = Depends(get_db)):
         }
     )
 
-# Okta SSO Routes
+# Auth0 SSO Routes
 @router.get("/okta/login")
 async def okta_login():
-    """Redirect user to Okta for authentication."""
-    if not all([OKTA_DOMAIN, OKTA_CLIENT_ID, OKTA_REDIRECT_URI]):
+    """Redirect user to Auth0 for authentication."""
+    if not all([AUTH0_DOMAIN, AUTH0_CLIENT_ID, AUTH0_REDIRECT_URI]):
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Okta configuration missing"
+            detail="Auth0 configuration missing"
         )
     
-    # Build Okta authorization URL
+    # Build Auth0 authorization URL
     auth_params = {
-        "client_id": OKTA_CLIENT_ID,
+        "client_id": AUTH0_CLIENT_ID,
         "response_type": "code",
         "scope": "openid profile email",
-        "redirect_uri": OKTA_REDIRECT_URI,
-        "state": "random_state_string"  # In production, generate and store random state
+        "redirect_uri": AUTH0_REDIRECT_URI,
+        "state": "random_state_string"
     }
     
-    auth_url = f"https://{OKTA_DOMAIN}/oauth2/default/v1/authorize?{urlencode(auth_params)}"
+    auth_url = f"https://{AUTH0_DOMAIN}/authorize?{urlencode(auth_params)}"
     
     return RedirectResponse(url=auth_url)
 
 @router.get("/okta/callback")
 async def okta_callback(code: str, state: str, db: Session = Depends(get_db)):
-    """Handle Okta OAuth callback."""
+    """Handle Auth0 OAuth callback."""
     
-    if not all([OKTA_DOMAIN, OKTA_CLIENT_ID, OKTA_CLIENT_SECRET]):
+    if not all([AUTH0_DOMAIN, AUTH0_CLIENT_ID, AUTH0_CLIENT_SECRET]):
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Okta configuration missing"
+            detail="Auth0 configuration missing"
         )
     
     try:
@@ -159,36 +159,41 @@ async def okta_callback(code: str, state: str, db: Session = Depends(get_db)):
         token_data = {
             "grant_type": "authorization_code",
             "code": code,
-            "redirect_uri": OKTA_REDIRECT_URI,
-            "client_id": OKTA_CLIENT_ID,
-            "client_secret": OKTA_CLIENT_SECRET
+            "redirect_uri": AUTH0_REDIRECT_URI,
+            "client_id": AUTH0_CLIENT_ID,
+            "client_secret": AUTH0_CLIENT_SECRET,
         }
         
+        print(f"Token exchange data: {token_data}")
+        print(f"Token URL: https://{AUTH0_DOMAIN}/oauth/token")
+        
         token_response = requests.post(
-            f"https://{OKTA_DOMAIN}/oauth2/default/v1/token",
-            data=token_data,
-            headers={"Accept": "application/json"}
+            f"https://{AUTH0_DOMAIN}/oauth/token",
+            json=token_data,
+            headers={"Content-Type": "application/json"}
         )
+        
+        print(f"Token response status: {token_response.status_code}")
+        print(f"Token response body: {token_response.text}")
         
         if token_response.status_code != 200:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Failed to exchange authorization code"
+                detail=f"Failed to exchange authorization code: {token_response.text}"
             )
         
         token_info = token_response.json()
-        id_token = token_info.get("id_token")
         
-        # Get user info from Okta
+        # Get user info from Auth0
         userinfo_response = requests.get(
-            f"https://{OKTA_DOMAIN}/oauth2/default/v1/userinfo",
+            f"https://{AUTH0_DOMAIN}/userinfo",
             headers={"Authorization": f"Bearer {token_info.get('access_token')}"}
         )
         
         if userinfo_response.status_code != 200:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Failed to get user info from Okta"
+                detail="Failed to get user info from Auth0"
             )
         
         userinfo = userinfo_response.json()
@@ -198,33 +203,35 @@ async def okta_callback(code: str, state: str, db: Session = Depends(get_db)):
         if not email:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Email not provided by Okta"
+                detail="Email not provided by Auth0"
             )
         
         # Find or create user
         user = db.query(User).filter(User.email == email).first()
         
         if not user:
-            # Create new user from Okta
+            # Create new user from Auth0
             user = User(
                 email=email,
-                hashed_password=None,  # No password for SSO users
+                hashed_password=None,
                 provider=AuthProvider.OKTA
             )
             db.add(user)
             db.commit()
             db.refresh(user)
         elif user.provider != AuthProvider.OKTA:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="This account already exists with local authentication"
+            # User exists with different provider
+            error_message = "This account already exists with local authentication. Please use a different email for Auth0 login."
+            return RedirectResponse(
+                url=f"http://localhost:3000?error={error_message}",
+                status_code=302
             )
         
         # Create JWT token for our app
         access_token = create_access_token(data={"sub": user.email})
         
         # Redirect to frontend with token
-        frontend_url = "http://localhost:3000"  # Adjust if using different port
+        frontend_url = "http://localhost:3000"
         callback_params = {
             "access_token": access_token,
             "token_type": "bearer",
@@ -239,7 +246,7 @@ async def okta_callback(code: str, state: str, db: Session = Depends(get_db)):
     except requests.RequestException as e:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Error communicating with Okta: {str(e)}"
+            detail=f"Error communicating with Auth0: {str(e)}"
         )
 
 # Security
